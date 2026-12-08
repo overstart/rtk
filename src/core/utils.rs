@@ -64,6 +64,99 @@ pub fn from_json_str<'a, T: serde::Deserialize<'a>>(s: &'a str) -> serde_json::R
     serde_json::from_str(strip_leading_bom(s))
 }
 
+/// Remove JSONC syntax (`//`, `/* */` comments and trailing commas) so a
+/// strict JSON parser can read it. String literals are copied verbatim, so a
+/// URL like `"https://…"` keeps its slashes.
+pub fn strip_jsonc(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for n in chars.by_ref() {
+                    if n == '\n' {
+                        out.push(n);
+                        break;
+                    }
+                }
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut prev = '\0';
+                for n in chars.by_ref() {
+                    if prev == '*' && n == '/' {
+                        break;
+                    }
+                    prev = n;
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+
+    let mut out2 = String::with_capacity(out.len());
+    let mut chars = out.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while let Some(c) = chars.next() {
+        if in_string {
+            out2.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out2.push(c);
+        } else if c == ',' {
+            let mut ahead = chars.clone();
+            while ahead.peek().is_some_and(|n| n.is_whitespace()) {
+                ahead.next();
+            }
+            if matches!(ahead.peek(), Some('}') | Some(']')) {
+                continue;
+            }
+            out2.push(c);
+        } else {
+            out2.push(c);
+        }
+    }
+
+    out2
+}
+
+/// BOM- and JSONC-tolerant config parser. OpenCode writes and documents its
+/// `opencode.json(c)` as JSONC; the rtk hook must read the same rules OpenCode
+/// itself applies, so comments and trailing commas are not a parse failure.
+pub fn from_jsonc_str<T: serde::de::DeserializeOwned>(s: &str) -> serde_json::Result<T> {
+    serde_json::from_str(&strip_jsonc(strip_leading_bom(s)))
+}
+
 /// Executes a command and returns cleaned stdout/stderr.
 ///
 /// # Arguments
@@ -1896,5 +1989,35 @@ mod tests {
 
         // Nothing named and rtk may fetch: npx is the only runner that can.
         assert_eq!(exec_runner(None, MissingTool::Fetch), "npx");
+    }
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas_parse() {
+        let jsonc = r#"
+        {
+          // a line comment
+          "permissions": [
+            { "action": "shell", "resource": "ls *", "effect": "deny" }, // trailing on a line
+            /* block comment */
+          ],
+        }
+        "#;
+        let v: Value = from_jsonc_str(jsonc).expect("JSONC config must parse");
+        assert_eq!(v["permissions"][0]["resource"], "ls *");
+    }
+
+    #[test]
+    fn jsonc_stripping_keeps_slashes_and_stars_inside_strings() {
+        let v: Value = from_jsonc_str(r#"{"url": "https://example.com/a/*b*/c", "glob": "src/**/*.rs", "c": "// not a comment"}"#)
+            .expect("string literals must survive");
+        assert_eq!(v["url"], "https://example.com/a/*b*/c");
+        assert_eq!(v["glob"], "src/**/*.rs");
+        assert_eq!(v["c"], "// not a comment");
+    }
+
+    #[test]
+    fn strict_json_still_parses_through_the_jsonc_parser() {
+        let v: Value = from_jsonc_str(r#"{"a":[1,2,3]}"#).expect("strict JSON must parse");
+        assert_eq!(v["a"][2], 3);
     }
 }
